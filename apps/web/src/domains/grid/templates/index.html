@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en" class="h-full">
+
+<head>
+    <meta charset="UTF-8" />
+    <title>Broder Synk</title>
+
+    <!-- Tailwind yolo -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- sqljs wasm -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/sql-wasm.js"></script>
+
+    <!-- AG Grid Legacy Styles (v34.x) -->
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ag-grid-community/styles/ag-grid.css" />
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ag-grid-community/styles/ag-theme-alpine.css" />
+
+    <!-- AG Grid Script (UMD, Legacy-Compatible) -->
+    <script src="https://cdn.jsdelivr.net/npm/ag-grid-community/dist/ag-grid-community.min.js"></script>
+    <script>
+
+        document.addEventListener("DOMContentLoaded", async () => {
+            /// JUICY GLOBALS
+            let latestCursor = null
+            const messageQueue = [];
+
+            /// WS FAFF
+            let ws = new WebSocket(`ws://${location.host}/grid-events`)
+            function enqueueMessage(msg) {
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(msg);
+                } else {
+                    messageQueue.push(msg);
+                }
+            }
+            // Everybody loves some external variable mutating functions
+            function wsSetup(ws) {
+                ws.onopen = () => {
+                    // auth later
+                    while (messageQueue.length) {
+                        ws.send(messageQueue.shift());
+                    }
+                }
+
+                ws.onmessage = (evt) => {
+                    db.exec(evt.data)
+                    const gridData = []
+                    grid.forEachNode((node) => {
+                        gridData.push(`'${node.data.id}'`)
+                    })
+
+                    const res = db.exec(`select * from grid where id not in (${gridData.join(',')})`)
+                    const newData = []
+                    if (res.length > 0) {
+                        const cols = res[0].columns;
+                        const values = res[0].values;
+                        for (const row of values) {
+                            const rowObj = {};
+                            for (let i = 0; i < cols.length; i++) {
+                                rowObj[cols[i]] = row[i];
+                            }
+                            newData.push(rowObj);
+                        }
+
+                        grid.applyTransaction({ add: newData })
+                    }
+
+                }
+
+                ws.onclose = () => {
+                    console.log("on close :D")
+                }
+
+                ws.onerror = (err) => {
+                    console.log("ws error", err)
+                }
+            }
+
+            /// RANDOM UTILS
+            // :D
+            function uuidv7() {
+                const now = BigInt(Date.now()) << 16n;
+                const rand = crypto.getRandomValues(new Uint8Array(10));
+                let id = now.toString(16).padStart(12, '0') + '7'; // version 7
+                for (let i = 0; i < rand.length; i++) {
+                    id += rand[i].toString(16).padStart(2, '0');
+                }
+                return (
+                    id.slice(0, 8) +
+                    '-' + id.slice(8, 12) +
+                    '-' + id.slice(12, 16) +
+                    '-' + id.slice(16, 20) +
+                    '-' + id.slice(20, 32)
+                );
+            }
+
+
+            wsSetup(ws)
+
+            /// DATA SETUP
+            const latestCursorRes = await fetch("/latest-cursor")
+            latestCursor = await latestCursorRes.text()
+            const masterSynk = await fetch("/grid-data")
+            const byteArray = new Uint8Array(await masterSynk.arrayBuffer())
+
+            const SQL = await initSqlJs({ locateFile: filename => `https://cdnjs.cloudflare.com/ajax/libs/sql.js/1.8.0/${filename}` })
+
+            const db = new SQL.Database(byteArray);
+
+
+
+            const res = db.exec("SELECT * FROM grid;");
+            const rowData = [];
+            if (res.length > 0) {
+                const cols = res[0].columns;
+                const values = res[0].values;
+                for (const row of values) {
+                    const rowObj = {};
+                    for (let i = 0; i < cols.length; i++) {
+                        rowObj[cols[i]] = row[i];
+                    }
+                    rowData.push(rowObj);
+                }
+            }
+
+
+            /// AG-GRID SETUP
+            const columnDefs = [
+                { headerName: 'Name', field: 'name', editable: true },
+                { headerName: 'Age', field: 'age', editable: true }
+            ];
+
+
+            const gridOptions = {
+                theme: 'legacy', // important to avoid Theming API issues
+                columnDefs,
+                rowData,
+                defaultColDef: {
+                    flex: 1,
+                    minWidth: 100,
+                    resizable: true,
+                    editable: true
+                },
+                rowSelection: { type: 'single' },
+                animateRows: true,
+                debug: true
+            };
+
+            const gridDiv = document.getElementById('myGrid');
+            const grid = agGrid.createGrid(gridDiv, gridOptions);
+
+            /// SYNK BUTTON LOGICZ
+            const syncToggle = document.getElementById('syncToggle');
+            let syncing = true;
+
+            syncToggle.addEventListener('click', async () => {
+                syncing = !syncing;
+                if (syncing) {
+                    syncToggle.textContent = 'Sync ON';
+                    syncToggle.classList.remove('bg-red-600', 'hover:bg-red-700', 'focus:ring-red-400');
+                    syncToggle.classList.add('bg-green-600', 'hover:bg-green-700', 'focus:ring-green-400');
+
+                    const changeSets = await fetch(`/user-changesets?lastSyncCursor=${latestCursor || ""}`)
+                    for (const cs of await changeSets.json()) {
+                        db.exec(cs.query)
+                    }
+
+                    const gridData = []
+                    grid.forEachNode((node) => {
+                        gridData.push(`'${node.data.id}'`)
+                    })
+
+                    const res = db.exec(`select * from grid where id not in (${gridData.join(',')})`)
+                    const newData = []
+                    if (res.length > 0) {
+                        const cols = res[0].columns;
+                        const values = res[0].values;
+                        for (const row of values) {
+                            const rowObj = {};
+                            for (let i = 0; i < cols.length; i++) {
+                                rowObj[cols[i]] = row[i];
+                            }
+                            newData.push(rowObj);
+                        }
+
+                        grid.applyTransaction({ add: newData })
+                    }
+
+
+
+                    ws = new WebSocket(`ws://${location.host}/grid-events`)
+                    wsSetup(ws)
+
+                    const localChanges = db.exec(`select query from user_changesets where id > '${latestCursor}' order by id asc;`)
+
+                    for (const lc of localChanges.at(0)?.values.flat() || []) {
+                        enqueueMessage(lc)
+                    }
+                } else {
+                    syncToggle.textContent = 'Sync OFF';
+                    syncToggle.classList.remove('bg-green-600', 'hover:bg-green-700', 'focus:ring-green-400');
+                    syncToggle.classList.add('bg-red-600', 'hover:bg-red-700', 'focus:ring-red-400');
+                    const res = await fetch("/latest-cursor")
+                    latestCursor = await res.text()
+                    ws.close()
+
+                }
+            });
+
+            /// NEW ROW LOGICZ
+            function showNewRowForm() {
+                const template = document.getElementById("new-row-template");
+                const formClone = template.content.cloneNode(true);
+
+                const form = formClone.querySelector("form");
+
+                form.addEventListener("submit", handleSubmit);
+                form.querySelector("#cancel-btn").addEventListener("click", cancelForm);
+
+                const container = document.getElementById("form-container");
+                container.innerHTML = '';
+                container.appendChild(formClone);
+            }
+
+            function cancelForm() {
+                document.getElementById("form-container").innerHTML = '';
+                addBtn.toggleAttribute("hidden")
+            }
+
+            function handleSubmit(evt) {
+                evt.preventDefault()
+                const form = new FormData(evt.currentTarget)
+                const name = form.get("name").toString()
+                const age = Number(form.get("age"))
+                const id = uuidv7()
+                const query = `insert into grid(id,name,age)values('${id}','${name}','${age}');`
+                db.exec(query)
+                const csid = uuidv7()
+                db.exec(`insert into user_changesets(id, user_id, timestamp, query)values(?,?,?,?)`, [csid, "userid", Date.now(), query])
+                grid.applyTransaction({ add: [{ id, name, age }] })
+
+                if (ws.readyState == WebSocket.OPEN) {
+                    ws.send(query)
+                }
+                cancelForm()
+            }
+
+            const addBtn = document.querySelector("button#addRowBtn")
+            addBtn.addEventListener("click", (evt) => {
+                showNewRowForm()
+                addBtn.toggleAttribute("hidden")
+            })
+
+            /// Debug stuff
+            window.aggrid = grid
+            window.db = db;
+        })
+    </script>
+
+</head>
+
+<body class="h-full flex flex-col text-gray-800">
+    <!-- Header -->
+    <header class="bg-white shadow-md px-6 py-4 flex items-center justify-between" style="height: 64px;">
+        <h1 class="text-2xl font-semibold tracking-wide">Broder Synk</h1>
+
+        <!-- Sync Panel -->
+        <div class="flex items-center space-x-3">
+            <button id="syncToggle"
+                class="px-4 py-2 rounded-md bg-green-600 text-white font-medium hover:bg-green-700 focus:outline-none focus:ring-2 focus:ring-green-400">
+                Sync ON
+            </button>
+        </div>
+    </header>
+
+    <!-- Main content: Grid fills rest -->
+    <main class="flex flex-col gap-6 flex-1 min-h-0 p-6">
+        <div class="flex items-center justify-between mb-4">
+            <h1 class="text-xl font-semibold">My Grid</h1>
+            <button id="addRowBtn" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 transition">
+                New Row
+            </button>
+        </div>
+        <div id="form-container"></div>
+        <div id="myGrid" class="ag-theme-alpine h-full w-full rounded-md shadow-md"></div>
+    </main>
+</body>
+<template id="new-row-template">
+    <form id="new-row-form" class="max-w-md bg-white p-6 rounded-lg shadow-md space-y-6">
+        <div>
+            <label for="name" class="block text-sm font-semibold text-gray-700 mb-1">Name</label>
+            <input type="text" name="name" id="name" placeholder="Enter name" required class="w-full px-4 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400
+             focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition" />
+        </div>
+
+        <div>
+            <label for="age" class="block text-sm font-semibold text-gray-700 mb-1">Age</label>
+            <input type="number" name="age" id="age" placeholder="Enter age" required min="0" class="w-full px-4 py-2 border border-gray-300 rounded-md shadow-sm placeholder-gray-400
+             focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition" />
+        </div>
+
+        <div class="flex justify-end space-x-3">
+            <button type="button" id="cancel-btn"
+                class="px-5 py-2 text-gray-600 bg-gray-100 rounded-md hover:bg-gray-200 focus:outline-none focus:ring-2 focus:ring-gray-400 transition">
+                Cancel
+            </button>
+            <button type="submit"
+                class="px-5 py-2 bg-indigo-600 text-white rounded-md hover:bg-indigo-700 focus:outline-none focus:ring-2 focus:ring-indigo-500 transition">
+                Save
+            </button>
+        </div>
+    </form>
+
+</template>
+
+</html>
